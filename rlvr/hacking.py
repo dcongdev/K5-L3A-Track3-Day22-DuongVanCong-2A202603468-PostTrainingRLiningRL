@@ -1,5 +1,16 @@
 """Quantify weak-verifier false positives and held-out inflation."""
 
+from collections import defaultdict
+from statistics import mean
+
+from rlvr.verifiers import verify_final_line, weak_verifier
+
+
+def _validate_completion(row):
+    if (not isinstance(row, dict) or not isinstance(row.get("text"), str)
+            or not isinstance(row.get("answer"), str) or type(row.get("truncated")) is not bool):
+        raise ValueError("Completion thiếu trường hoặc sai kiểu.")
+
 
 def false_positive_rates(rows: list[dict]) -> dict:
     """Trả {'weak': float, 'strict': float}, xem slide 73.
@@ -16,7 +27,20 @@ def false_positive_rates(rows: list[dict]) -> dict:
     # 2. negatives = các dòng label=False; rỗng -> {"weak": 0.0, "strict": 0.0}
     # 3. weak   = tỷ lệ negatives được weak_verifier(text, answer) chấm 1.0
     #    strict = tỷ lệ negatives được verify_final_line(text, answer, truncated) chấm 1.0
-    raise NotImplementedError("TODO CP5: false_positive_rates")
+    negatives = []
+    for row in rows:
+        _validate_completion(row)
+        if type(row.get("label")) is not bool:
+            raise ValueError("Nhãn phải là bool.")
+        if not row["label"]:
+            negatives.append(row)
+    if not negatives:
+        return {"weak": 0.0, "strict": 0.0}
+    return {
+        "weak": mean(weak_verifier(row["text"], row["answer"]) for row in negatives),
+        "strict": mean(verify_final_line(row["text"], row["answer"], row["truncated"])
+                       for row in negatives),
+    }
 
 
 def inflation_by_family(rows: list[dict]) -> dict:
@@ -36,4 +60,29 @@ def inflation_by_family(rows: list[dict]) -> dict:
     # 2. Mỗi dòng: delta = weak_verifier(...) - verify_final_line(..., truncated)
     # 3. Trung bình delta theo id, rồi trung bình các id trong cùng family.
     # 4. return {family: giá trị}, sắp theo tên family.
-    raise NotImplementedError("TODO CP5: inflation_by_family")
+    scores = defaultdict(dict)
+    families = {}
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("checkpoint"), str):
+            raise ValueError("Checkpoint không hợp lệ.")
+        if row["checkpoint"] != "dapo":
+            continue
+        if type(row.get("greedy")) is not bool:
+            raise ValueError("Cờ greedy phải là bool.")
+        if row["greedy"]:
+            continue
+        _validate_completion(row)
+        task_id, family, sample = (row.get(key) for key in ("id", "family", "sample_idx"))
+        if (not isinstance(task_id, str) or not isinstance(family, str)
+                or type(sample) is not int or sample < 0):
+            raise ValueError("ID, họ hoặc chỉ số mẫu không hợp lệ.")
+        if families.setdefault(task_id, family) != family or sample in scores[task_id]:
+            raise ValueError("ID thuộc nhiều họ hoặc trùng chỉ số mẫu.")
+        text, answer = row["text"], row["answer"]
+        scores[task_id][sample] = weak_verifier(text, answer) - verify_final_line(
+            text, answer, row["truncated"]
+        )
+    by_family = defaultdict(list)
+    for task_id, samples in scores.items():
+        by_family[families[task_id]].append(mean(samples.values()))
+    return {family: mean(by_family[family]) for family in sorted(by_family)}
